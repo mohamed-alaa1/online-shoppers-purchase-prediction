@@ -12,6 +12,8 @@ from sklearn.metrics import (roc_auc_score, average_precision_score, precision_s
                              f1_score, confusion_matrix, roc_curve, precision_recall_curve)
 
 import features  # joblib needs this module to load the pipeline (add_features lives here)
+from bonus import (QUESTIONS, SCENARIOS, SIMULATION_LABELS, answer_question,
+                   question_index, score_scenario)
 from features import INPUT_COLS, NUM_INPUTS, CAT_COLS
 
 BASE = Path(__file__).parent
@@ -40,6 +42,11 @@ def load_data():
 @st.cache_data
 def load_test_preds():
     return pd.read_csv(BASE / "models" / "test_predictions.csv")
+
+
+@st.cache_resource
+def load_question_index():
+    return question_index()
 
 
 model, seg, info = load_models()
@@ -95,8 +102,9 @@ st.sidebar.info(
     "should not be used as the only reason for a decision.")
 
 st.title("Online Shoppers Purchase Prediction")
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    ["Predict a session", "Batch CSV scoring", "Visitor segments", "Behavior patterns", "Model performance"])
+tab1, tab2, tab3, tab4, tab5, assistant_tab, simulator_tab = st.tabs(
+    ["Predict a session", "Batch CSV scoring", "Visitor segments", "Behavior patterns",
+     "Model performance", "Smart assistant", "What-if simulator"])
 
 # tab: single prediction
 with tab1:
@@ -155,6 +163,11 @@ with tab1:
             st.error("The model could not score this input: " + str(e))
             st.stop()
 
+        st.session_state["last_prediction"] = {
+            "row": row, "probability": prob, "segment": s,
+            "version": st.session_state.get("last_prediction", {}).get("version", 0) + 1,
+        }
+
         a, b, c = st.columns(3)
         a.metric("Purchase probability", f"{prob:.1%}")
         b.metric("Decision", "likely to buy" if prob >= THR else "unlikely to buy")
@@ -191,6 +204,85 @@ with tab1:
         fig.add_vline(x=pv, line_dash="dot", annotation_text="your input")
         st.plotly_chart(fig, use_container_width=True)
         st.caption("Everything else is kept the same as your input, only PageValues changes.")
+
+with assistant_tab:
+    st.write("Ask in your own words about purchases, visitor types, segments, model performance, "
+             "your last prediction, or what the shop could test.")
+    with st.expander("Example questions"):
+        for examples in QUESTIONS.values():
+            st.write(examples[0])
+    with st.form("ask_project"):
+        question = st.text_input("Question about the project", max_chars=250, key="project_question_input")
+        asked = st.form_submit_button("Ask")
+    if asked:
+        st.session_state["project_question"] = question.strip()
+    if "project_question" in st.session_state:
+        last_question = st.session_state["project_question"]
+        if last_question:
+            matched, answer, source = answer_question(
+                last_question, load_question_index(), df, info, st.session_state.get("last_prediction"))
+            st.write(last_question)
+            if matched:
+                st.caption("Matched question: " + matched)
+            st.write(answer)
+            if source:
+                st.caption("Source: " + source)
+        else:
+            st.info("Enter a question to see an answer.")
+
+with simulator_tab:
+    last = st.session_state.get("last_prediction")
+    bases = ["Training defaults"]
+    if last:
+        bases.append("Last scored session")
+    base = st.selectbox("Original session", bases, key="sim_base")
+    use_last = base == "Last scored session"
+    original = last["row"] if use_last else pd.DataFrame([{**info["defaults"], "Weekend": False}])
+    baseline = original.iloc[0]
+    scenario = st.selectbox("Scenario", list(SCENARIOS), key="sim_scenario")
+    preset = SCENARIOS[scenario]
+    revision = last["version"] if use_last else 0
+    edits = {}
+    cols = st.columns(len(SIMULATION_LABELS))
+    for col, (feature, label) in zip(cols, SIMULATION_LABELS.items()):
+        value = preset.get(feature, baseline[feature])
+        upper = max(info["numeric_ranges"][feature][1], baseline[feature])
+        key = f"sim_{base}_{revision}_{scenario}_{feature}"
+        if feature == "ProductRelated":
+            edits[feature] = col.number_input(
+                label, min_value=0, max_value=int(upper), value=int(value), step=1, key=key)
+        else:
+            rate = feature in ["BounceRates", "ExitRates"]
+            edits[feature] = col.number_input(
+                label, min_value=0.0, max_value=float(upper), value=float(value),
+                step=0.001 if rate else 1.0, format="%.4f" if rate else "%.2f", key=key)
+    if edits["ProductRelated"] == 0 and edits["ProductRelated_Duration"] > 0:
+        st.warning("Set product time to zero when the session has no product pages.")
+    else:
+        comparison = score_scenario(original, edits, predict, info)
+        before, after = comparison["Purchase probability"]
+        a, b = st.columns(2)
+        a.metric("Original purchase probability", f"{before:.2%}")
+        b.metric("Modified purchase probability", f"{after:.2%}",
+                 f"{100 * (after - before):+.2f} percentage points")
+        bar = px.bar(comparison, x="Session", y="Purchase probability", color="Session",
+                     hover_data=["Decision", "Segment"], range_y=[0, 1])
+        bar.update_yaxes(tickformat=".0%")
+        bar.update_layout(showlegend=False, height=330)
+        bar.add_hline(y=THR, line_dash="dash", annotation_text=f"Decision threshold {THR:.2%}")
+        st.plotly_chart(bar)
+        st.dataframe(comparison.set_index("Session")[["Decision", "Segment"]])
+        changed = [f for f in edits if edits[f] != baseline[f]]
+        if changed:
+            st.write("Changes from the original session")
+            st.dataframe(pd.DataFrame(
+                {"Original": [baseline[f] for f in changed], "Modified": [edits[f] for f in changed]},
+                index=[SIMULATION_LABELS[f] for f in changed]))
+        else:
+            st.caption("Edit an input or pick a scenario to compare against the original session.")
+    st.caption("Both rows use the saved purchase and K-Means models. These changes show how the "
+               "models respond to the inputs. They do not establish causation.")
+    st.caption("Page value can reflect transactions and may be unavailable early in a session.")
 
 # tab: batch scoring
 with tab2:
